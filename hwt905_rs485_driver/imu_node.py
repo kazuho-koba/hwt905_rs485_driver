@@ -2,6 +2,7 @@ import math
 import threading
 import time
 from .timing_diagnostics import TimingDiagnostics
+from .period_schedule import next_deadline
 
 import rclpy
 from rclpy.node import Node
@@ -48,6 +49,9 @@ class Hwt905ImuNode(Node):
         self.declare_parameter("slave_id", 80)  # modbusスレーブID（0x50）
         self.declare_parameter("frame_id", "base_link")
         self.declare_parameter("poll_hz", 100.0)  # 読み取り周期
+        # A/B用。既定は従来制御を維持し、明示的に有効化したときだけ位相を回復する。
+        self.declare_parameter("recover_small_overrun", False)
+        self.recover_small_overrun = bool(self.get_parameter("recover_small_overrun").value)
         # 無効時はCSVも追加時刻計測も行わない。記録は終了時に一括保存する。
         self.declare_parameter("timing_diagnostics", False)
         self.declare_parameter("timing_csv", "")
@@ -175,10 +179,12 @@ class Hwt905ImuNode(Node):
             pitch_imu = angle_radian[1]  # IMU Y軸まわり
             yaw_imu = angle_radian[2]  # IMU Z軸まわり
 
-            # 観測結果に合わせて ROS 座標系に変換
+            # センサのEuler角をそのままquaternionへ変換する。
+            # RViz表示を合わせる目的で入れていたyaw−90度は適用しない。
+            # 取付回転はURDF、磁気方位の校正はheading側の責務とし、混同しない。
             roll_ros = roll_imu
             pitch_ros = pitch_imu
-            yaw_ros = yaw_imu - math.pi/2.0
+            yaw_ros = yaw_imu
 
             qua = quaternion_from_euler(roll_ros, pitch_ros, yaw_ros)
 
@@ -249,20 +255,16 @@ class Hwt905ImuNode(Node):
 
 
             # 次回の絶対実行予定時刻を更新
-            next_time += period
-
             now = time.perf_counter()
-            sleep_time = next_time - now
             if self._timing is not None:
                 self._timing.add(cycle_start, scheduled_start, period, read_end,
                                  conversion_end, publish_end, now, "ok")
-
+            next_time = next_deadline(next_time, now, period, self.recover_small_overrun)
+            sleep_time = next_time - now
             if sleep_time > 0:
                 time.sleep(sleep_time)
-            else:
-                # 処理遅延などで予定時刻をすでに超過した場合、
-                # 過去のdeadlineを追いかけず、次の周期基準を現在時刻から再設定する
-                next_time = now
+            # 小さな超過時は即座に次の実測へ進み、後続の余裕で位相を回復する。
+            # 1周期以上の超過はhelperが基準を戻し、無制限のcatch-upを防ぐ。
 
         self.get_logger().info("IMU読み取りループを終了します")
 
