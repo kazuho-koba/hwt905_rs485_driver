@@ -1,5 +1,18 @@
 # hwt905_rs485_driver
 
+## 磁気データの補正
+
+`wit_mag_corrector`はIMU読み取りとは別プロセスで`/wit/mag`を購読し、
+各軸を`(raw - bias) * scale`で補正して`/wit/mag_corrected`へ発行する。
+header・frameは入力を引き継ぎ、共分散は軸ごとのscaleで変換する。
+ドライバが出力する磁気値の単位はraw register値で、Teslaではない。
+方位offset・傾斜補償は磁気ベクトルに適用しない。
+
+Patasmonkeyでは`pm_bringup`から起動し、車体取付け後に推定した暫定値を
+`pm_config/config/hwt905_mag_calibration.yaml`に保存する。静止水平面で
+求めた値であり、z bias、回転中や傾斜・実走行は未検証である。生値を残して
+後から再評価できるよう、mission bagには生・補正済みの両方を記録する。
+
 ## 現行構成の取得上限を検証する
 
 ### serial/USB転送の時間分解
