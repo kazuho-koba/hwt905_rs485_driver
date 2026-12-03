@@ -1,4 +1,3 @@
-import math
 import threading
 import time
 from .timing_diagnostics import TimingDiagnostics
@@ -6,9 +5,10 @@ from .period_schedule import next_deadline
 
 import rclpy
 from rclpy.node import Node
+from rclpy.time import Time
 
 from sensor_msgs.msg import Imu, MagneticField
-from tf_transformations import quaternion_from_euler
+from .measurement import convert_measurement
 
 import serial
 import serial.tools.list_ports
@@ -49,10 +49,16 @@ class Hwt905ImuNode(Node):
         self.declare_parameter("slave_id", 80)  # modbusスレーブID（0x50）
         self.declare_parameter("frame_id", "base_link")
         self.declare_parameter("poll_hz", 100.0)  # 読み取り周期
+        # 同じFC3応答から生成するIMUと磁気に共通の時刻を付ける。
+        # post_conversionは従来の時刻付けを必要とする比較用。
+        self.declare_parameter("timestamp_mode", "read_midpoint")
+        self.timestamp_mode = self.get_parameter("timestamp_mode").value
+        if self.timestamp_mode not in ("read_midpoint", "post_conversion"):
+            raise ValueError("timestamp_modeはread_midpointまたはpost_conversionを指定してください")
         # A/B用。既定は従来制御を維持し、明示的に有効化したときだけ位相を回復する。
         self.declare_parameter("recover_small_overrun", False)
         self.recover_small_overrun = bool(self.get_parameter("recover_small_overrun").value)
-        # 無効時はCSVも追加時刻計測も行わない。記録は終了時に一括保存する。
+        # 無効時は周期診断用の計測とCSV保存を行わない。
         self.declare_parameter("timing_diagnostics", False)
         self.declare_parameter("timing_csv", "")
         self.declare_parameter("timing_max_samples", 60000)
@@ -135,15 +141,22 @@ class Hwt905ImuNode(Node):
         if self._timing is not None:
             self._timing.mark('read_loop_start_s')
 
+        clock = self.get_clock()
+        use_midpoint = self.timestamp_mode == "read_midpoint"
         while rclpy.ok() and self._running:
             if self._timing is not None:
                 cycle_start = time.perf_counter()
                 scheduled_start = next_time
             try:
+                # FC3の前後をROS時計で挟む。変換やpublishの待ちは区間に含めない。
+                if use_midpoint:
+                    request_stamp = clock.now()
                 # レジスタ52から12個（加速度3、角速度3、磁気3、オイラー角3）
                 reg = self.master.execute(
                     self.slave_id, cst.READ_HOLDING_REGISTERS, 52, 12
                 )
+                if use_midpoint:
+                    response_stamp = clock.now()
             except Exception as e:
                 if self._timing is not None:
                     self._timing.add(cycle_start, scheduled_start, period,
@@ -158,38 +171,17 @@ class Hwt905ImuNode(Node):
             # 16bitレジスタを符号付きに変換
             if self._timing is not None:
                 read_end = time.perf_counter()
-            v = [0] * 12
-            for i in range(12):
-                if reg[i] > 32767:
-                    v[i] = reg[i] - 65536
-                else:
-                    v[i] = reg[i]
+            acceleration, angular_velocity, magnetometer, qua = convert_measurement(reg)
 
-            # スケーリングはROS1版と同じ
-            acceleration = [v[i] / 32768.0 * 16.0 * 9.8 for i in range(0, 3)]
-            angular_velocity = [
-                v[i] / 32768.0 * 2000.0 * math.pi / 180.0 for i in range(3, 6)
-            ]
-            magnetometer = v[6:9]
-            angle_degree = [v[i] / 32768.0 * 180.0 for i in range(9, 12)]
-            angle_radian = [deg * math.pi / 180.0 for deg in angle_degree]
-
-            # IMUが出しているroll/pitch/yaw (IMU座標系)
-            roll_imu = angle_radian[0]  # IMU X軸まわり
-            pitch_imu = angle_radian[1]  # IMU Y軸まわり
-            yaw_imu = angle_radian[2]  # IMU Z軸まわり
-
-            # センサのEuler角をそのままquaternionへ変換する。
-            # RViz表示を合わせる目的で入れていたyaw−90度は適用しない。
-            # 取付回転はURDF、磁気方位の校正はheading側の責務とし、混同しない。
-            roll_ros = roll_imu
-            pitch_ros = pitch_imu
-            yaw_ros = yaw_imu
-
-            qua = quaternion_from_euler(roll_ros, pitch_ros, yaw_ros)
-
-            # タイムスタンプとframe_id設定
-            stamp = self.get_clock().now().to_msg()
+            # 通信区間の中点を測定時刻の近似として使う。時計が通信中に逆行した
+            # 場合は無効な区間を平均せず、応答直後の時刻を採用する。
+            if use_midpoint:
+                before = request_stamp.nanoseconds
+                after = response_stamp.nanoseconds
+                stamp_ns = (before + after) // 2 if before <= after else after
+                stamp = Time(nanoseconds=stamp_ns, clock_type=response_stamp.clock_type).to_msg()
+            else:
+                stamp = clock.now().to_msg()
             self.imu_msg.header.stamp = stamp
             self.imu_msg.header.frame_id = self.frame_id
 

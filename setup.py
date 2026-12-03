@@ -26,6 +26,8 @@ setup(
     entry_points={
         "console_scripts": [
             "hwt905_imu_node=hwt905_rs485_driver.imu_node:main",
+            "probe_wit_device_clock=hwt905_rs485_driver.probe_device_clock:main",
+            "compare_wit_imu_timestamps=hwt905_rs485_driver.compare_imu_timestamps:main",
             "wit_mag_corrector=hwt905_rs485_driver.wit_mag_corrector:main",
             "hwt905_imu_tf_broadcaster = hwt905_rs485_driver.imu_tf_broadcaster:main",
         ],
